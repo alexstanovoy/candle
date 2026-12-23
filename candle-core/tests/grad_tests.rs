@@ -653,6 +653,87 @@ test_device!(
     binary_grad_metal
 );
 
+fn accumulate_direct_and_fanout_grad(device: &Device) -> Result<()> {
+    // 1. Single-consumer subtraction (first entry via `accumulate_sub`).
+    let a = Var::new(&[2f32, 5., -3., 4.], device)?;
+    let b = Var::new(&[1f32, -2., 6., 0.5], device)?;
+    let y = (a.as_tensor() - b.as_tensor())?.sum_all()?;
+    let grads = y.backward()?;
+    let ga = grads.get(&a).context("no grad for a")?;
+    let gb = grads.get(&b).context("no grad for b")?;
+    assert!(ga.is_contiguous() && ga.layout().start_offset() == 0);
+    assert!(gb.is_contiguous() && gb.layout().start_offset() == 0);
+    assert_eq!(ga.to_vec1::<f32>()?, [1., 1., 1., 1.]);
+    assert_eq!(gb.to_vec1::<f32>()?, [-1., -1., -1., -1.]);
+
+    // 2. Multi-consumer fan-out mixing `accumulate` and `accumulate_sub` plus `where_cond` & `relu`.
+    // loss = sum((3 * x - x) + relu(x) + where(mask, 2 * x, -x))
+    // For x = [-2, 0.5, 3, -0.5] and mask = [1, 0, 1, 0]:
+    //   d(3x - x)/dx = [2, 2, 2, 2]
+    //   d(relu(x))/dx = [0, 1, 1, 0]
+    //   d(where)/dx = [2, -1, 2, -1]
+    //   total = [4, 2, 5, 1]
+    let x = Var::new(&[-2f32, 0.5, 3., -0.5], device)?;
+    let xt = x.as_tensor();
+    let mask = Tensor::new(&[1u8, 0, 1, 0], device)?;
+    let part1 = ((xt * 3.)? - xt)?;
+    let part2 = xt.relu()?;
+    let part3 = mask.where_cond(&(xt * 2.)?, &xt.neg()?)?;
+    let loss = ((part1 + part2)? + part3)?.sum_all()?;
+    let grads = loss.backward()?;
+    let gx = grads.get(&x).context("no grad for x")?;
+    assert!(gx.is_contiguous() && gx.layout().start_offset() == 0);
+    assert_eq!(gx.to_vec1::<f32>()?, [4., 2., 5., 1.]);
+
+    // 3. Non-contiguous / non-zero-offset grads (`cat` along dim 0 + `transpose`)
+    // combined with `index_select` (`or_insert` + `index_add`) on the same variable!
+    let w0 = Var::new(&[[1f32, 2.], [3., 4.]], device)?;
+    let w1 = Var::new(&[[5f32, 6.], [7., 8.]], device)?;
+    let cat = Tensor::cat(&[w0.as_tensor(), w1.as_tensor()], 0)?; // [4, 2]
+    let weights = Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.], [7., 8.]], device)?;
+    let cat_loss = (cat * &weights)?.sum_all()?;
+    // Also index_select row 1 of w1 so w1 gets both `cat` (narrow with start_offset > 0)
+    // and `index_select` (index_add) gradients.
+    let ids = Tensor::new(&[1u32, 1u32], device)?;
+    let sel_loss = w1.as_tensor().index_select(&ids, 0)?.sum_all()?;
+    // Also transpose w0 so w0 receives a transposed gradient plus `cat` offset-0 gradient.
+    let tr_weights = Tensor::new(&[[10f32, 20.], [30., 40.]], device)?;
+    let tr_loss = (w0.as_tensor().t()? * tr_weights)?.sum_all()?;
+    let total = ((cat_loss + sel_loss)? + tr_loss)?;
+    let grads = total.backward()?;
+    let gw0 = grads.get(&w0).context("no grad for w0")?;
+    let gw1 = grads.get(&w1).context("no grad for w1")?;
+    assert!(gw0.is_contiguous() && gw0.layout().start_offset() == 0);
+    assert!(gw1.is_contiguous() && gw1.layout().start_offset() == 0);
+    // gw0 = [[1, 2], [3, 4]] + [[10, 30], [20, 40]] = [[11, 32], [23, 44]]
+    assert_eq!(gw0.to_vec2::<f32>()?, [[11., 32.], [23., 44.]]);
+    // gw1 = [[5, 6], [7, 8]] + [[0, 0], [2, 2]] = [[5, 6], [9, 10]]
+    assert_eq!(gw1.to_vec2::<f32>()?, [[5., 6.], [9., 10.]]);
+
+    // 4. Non-contiguous single-consumer grad (`transpose` only) is stored contiguous at offset 0.
+    let m = Var::new(&[[1f32, 2., 3.], [4., 5., 6.]], device)?;
+    let coeff = Tensor::new(&[[1f32, 10.], [2., 20.], [3., 30.]], device)?;
+    let grads = (m.as_tensor().t()? * coeff)?.sum_all()?.backward()?;
+    let gm = grads.get(&m).context("no grad for m")?;
+    assert!(gm.is_contiguous() && gm.layout().start_offset() == 0);
+    assert_eq!(gm.to_vec2::<f32>()?, [[1., 2., 3.], [10., 20., 30.]]);
+
+    // 5. Empty tensor subtraction backward preserves contiguous zero-offset layout.
+    let empty = Var::zeros((0, 3), DType::F32, device)?;
+    let grads = empty.as_tensor().neg()?.sum_all()?.backward()?;
+    let ge = grads.get(&empty).context("no grad for empty")?;
+    assert!(ge.is_contiguous() && ge.layout().start_offset() == 0);
+    assert_eq!(ge.dims(), &[0, 3]);
+    Ok(())
+}
+
+test_device!(
+    accumulate_direct_and_fanout_grad,
+    accumulate_direct_and_fanout_grad_cpu,
+    accumulate_direct_and_fanout_grad_gpu,
+    accumulate_direct_and_fanout_grad_metal
+);
+
 test_device!(
     index_select_strided_ids_grad,
     index_select_strided_ids_grad_cpu,
