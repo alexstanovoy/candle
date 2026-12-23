@@ -51,8 +51,13 @@ impl Drop for CudaGraphHtodCacheGuard {
     }
 }
 
+struct LoadedModule {
+    funcs: HashMap<String, cudarc::driver::CudaFunction>,
+    module: Arc<cudarc::driver::CudaModule>,
+}
+
 pub struct ModuleStore {
-    mdls: [Option<Arc<cudarc::driver::CudaModule>>; kernels::ALL_IDS.len()],
+    mdls: [Option<LoadedModule>; kernels::ALL_IDS.len()],
 }
 
 #[derive(Clone)]
@@ -60,7 +65,7 @@ pub struct CudaDevice {
     id: DeviceId,
     context: Arc<cudarc::driver::CudaContext>,
     modules: Arc<std::sync::RwLock<ModuleStore>>,
-    custom_modules: Arc<std::sync::RwLock<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
+    custom_modules: Arc<std::sync::RwLock<HashMap<String, LoadedModule>>>,
     stream: Arc<cudarc::driver::CudaStream>,
     pub(crate) blas: Arc<cudarc::cublas::CudaBlas>,
     curand: Arc<Mutex<CudaRng>>,
@@ -317,19 +322,36 @@ impl CudaDevice {
         module_name: &str,
         ptx: &str,
     ) -> Result<CudaFunc> {
-        let ms = self.custom_modules.read().unwrap();
-        if let Some(mdl) = ms.get(module_name).as_ref() {
-            let func = mdl.load_function(fn_name).w()?;
+        {
+            let ms = self.custom_modules.read().unwrap();
+            if let Some(loaded) = ms.get(module_name) {
+                if let Some(func) = loaded.funcs.get(fn_name) {
+                    return Ok(CudaFunc {
+                        func: func.clone(),
+                        stream: self.stream.clone(),
+                    });
+                }
+            }
+        }
+        let mut ms = self.custom_modules.write().unwrap();
+        let loaded = match ms.entry(module_name.to_string()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let module = self.context.load_module(ptx.into()).w()?;
+                entry.insert(LoadedModule {
+                    module,
+                    funcs: HashMap::new(),
+                })
+            }
+        };
+        if let Some(func) = loaded.funcs.get(fn_name) {
             return Ok(CudaFunc {
-                func,
+                func: func.clone(),
                 stream: self.stream.clone(),
             });
         }
-        drop(ms);
-        let mut ms = self.custom_modules.write().unwrap();
-        let cuda_module = self.context.load_module(ptx.into()).w()?;
-        ms.insert(module_name.to_string(), cuda_module.clone());
-        let func = cuda_module.load_function(fn_name).w()?;
+        let func = loaded.module.load_function(fn_name).w()?;
+        loaded.funcs.insert(fn_name.to_string(), func.clone());
         Ok(CudaFunc {
             func,
             stream: self.stream.clone(),
@@ -337,19 +359,37 @@ impl CudaDevice {
     }
 
     pub fn get_or_load_func(&self, fn_name: &str, mdl: &kernels::Module) -> Result<CudaFunc> {
-        let ms = self.modules.read().unwrap();
-        if let Some(mdl) = ms.mdls[mdl.index()].as_ref() {
-            let func = mdl.load_function(fn_name).w()?;
+        let index = mdl.index();
+        {
+            let ms = self.modules.read().unwrap();
+            if let Some(loaded) = ms.mdls[index].as_ref() {
+                if let Some(func) = loaded.funcs.get(fn_name) {
+                    return Ok(CudaFunc {
+                        func: func.clone(),
+                        stream: self.stream.clone(),
+                    });
+                }
+            }
+        }
+        let mut ms = self.modules.write().unwrap();
+        let loaded = match &mut ms.mdls[index] {
+            Some(loaded) => loaded,
+            slot @ None => {
+                let module = self.context.load_module(mdl.ptx().into()).w()?;
+                slot.insert(LoadedModule {
+                    funcs: HashMap::new(),
+                    module,
+                })
+            }
+        };
+        if let Some(func) = loaded.funcs.get(fn_name) {
             return Ok(CudaFunc {
-                func,
+                func: func.clone(),
                 stream: self.stream.clone(),
             });
         }
-        drop(ms);
-        let mut ms = self.modules.write().unwrap();
-        let cuda_module = self.context.load_module(mdl.ptx().into()).w()?;
-        ms.mdls[mdl.index()] = Some(cuda_module.clone());
-        let func = cuda_module.load_function(fn_name).w()?;
+        let func = loaded.module.load_function(fn_name).w()?;
+        loaded.funcs.insert(fn_name.to_string(), func.clone());
         Ok(CudaFunc {
             func,
             stream: self.stream.clone(),
@@ -810,6 +850,82 @@ impl BackendDevice for CudaDevice {
 
     fn synchronize(&self) -> Result<()> {
         self.stream.synchronize().map_err(crate::Error::wrap)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_kernel_function_lookup() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+
+        // Builtin module: first call loads module & kernel, second hits cache.
+        let _f1 = dev.get_or_load_func("badd_f32", &kernels::BINARY)?;
+        {
+            let ms = dev.modules.read().unwrap();
+            let loaded = ms.mdls[kernels::BINARY.index()]
+                .as_ref()
+                .expect("binary module should be loaded");
+            assert_eq!(loaded.funcs.len(), 1);
+            assert!(loaded.funcs.contains_key("badd_f32"));
+        }
+        let _f2 = dev.get_or_load_func("badd_f32", &kernels::BINARY)?;
+        let _f3 = dev.get_or_load_func("bmul_f32", &kernels::BINARY)?;
+        {
+            let ms = dev.modules.read().unwrap();
+            let loaded = ms.mdls[kernels::BINARY.index()].as_ref().unwrap();
+            assert_eq!(loaded.funcs.len(), 2);
+        }
+
+        // Unknown kernel returns Err without poisoning the lock or cache.
+        assert!(dev
+            .get_or_load_func("nonexistent_kernel_xyz", &kernels::BINARY)
+            .is_err());
+        let _f4 = dev.get_or_load_func("badd_f32", &kernels::BINARY)?;
+
+        // Custom module caching path.
+        let _c1 =
+            dev.get_or_load_custom_func("bsub_f32", "test_custom_bin", kernels::BINARY.ptx())?;
+        let _c2 =
+            dev.get_or_load_custom_func("bsub_f32", "test_custom_bin", kernels::BINARY.ptx())?;
+        assert!(dev
+            .get_or_load_custom_func(
+                "missing_custom_fn",
+                "test_custom_bin",
+                kernels::BINARY.ptx()
+            )
+            .is_err());
+        {
+            let ms = dev.custom_modules.read().unwrap();
+            let loaded = ms
+                .get("test_custom_bin")
+                .expect("custom module should be cached");
+            assert_eq!(loaded.funcs.len(), 1);
+            assert!(loaded.funcs.contains_key("bsub_f32"));
+        }
+
+        // Concurrent lookups on a shared CudaDevice clone.
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let d = dev.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..32 {
+                        d.get_or_load_func("bdiv_f32", &kernels::BINARY).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Dropping and recreating CudaDevice does not reuse stale handles.
+        drop(dev);
+        let dev2 = CudaDevice::new(0)?;
+        let _f5 = dev2.get_or_load_func("badd_f32", &kernels::BINARY)?;
         Ok(())
     }
 }
